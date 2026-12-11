@@ -221,3 +221,15 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Ignore datasets, model weights, and virtual environments
+venv/
+.venv/
+data/raw/*
+!data/raw/.gitkeep
+checkpoints/
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+results/
