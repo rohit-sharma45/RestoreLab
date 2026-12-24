@@ -233,3 +233,16 @@ checkpoints/
 *.ckpt
 *.safetensors
 results/
+
+# Extra RestoreLab artifacts
+*.zip
+*.pkl
+outputs/
+
+# Local outputs, editor settings & scratch files
+output/
+.vscode/
+*.joblib
+practice.py
+test.png
+test2.png
