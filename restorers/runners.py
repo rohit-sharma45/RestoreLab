@@ -46,7 +46,9 @@ def boost_color_vibrance(
     out_bgr = cv2.cvtColor(cv2.merge((h, s, v)).astype(np.uint8), cv2.COLOR_HSV2BGR)
 
     if contrast_alpha != 1.0 or contrast_beta != 0:
-        out_bgr = cv2.convertScaleAbs(out_bgr, alpha=contrast_alpha, beta=contrast_beta)
+        out_bgr = np.rint(
+            np.clip(out_bgr.astype(np.float32) * contrast_alpha + contrast_beta, 0, 255)
+        ).astype(np.uint8)
 
     return out_bgr
 
@@ -437,13 +439,13 @@ def restore_blurry_baseline(img_bgr: np.ndarray) -> np.ndarray:
 class RestoreLabPipeline:
     """
     End-to-end RestoreLab pipeline:
-      1. Detect dominant degradation using CascadingRouter.
-      2. Route to the matching restoration handler:
-         - Clean  -> pass-through
-         - Dark   -> Zero-DCE++ + vibrance boost
-         - Noisy  -> NAFNet-SIDD-width32
-         - Blurry -> Restormer Defocus (DPDD) -> fallback NAFNet-GoPro -> fallback OpenCV
-      3. Apply tiled inference for high-resolution images.
+    1. Detect dominant degradation using CascadingRouter.
+    2. Route to the matching restoration handler:
+       - Clean  -> pass-through
+       - Dark   -> Zero-DCE++ + vibrance boost
+       - Noisy  -> NAFNet-SIDD-width32
+       - Blurry -> Restormer Defocus (DPDD) -> fallback NAFNet-GoPro -> fallback OpenCV
+    3. Apply tiled inference for high-resolution images.
     """
 
     def __init__(

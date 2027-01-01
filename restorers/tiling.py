@@ -1,4 +1,4 @@
-from typing import Callable, Tuple
+from typing import Callable
 import numpy as np
 
 
@@ -21,13 +21,14 @@ def process_tiled(
     tiles with feathered blending. If the image is smaller than `tile_size`, runs
     `fn` directly in one pass.
     """
+    if not (0 <= overlap < tile_size):
+        raise ValueError(f"Invalid overlap ({overlap}): must satisfy 0 <= overlap < tile_size ({tile_size}).")
+
     h, w = img_bgr.shape[:2]
     if h <= tile_size and w <= tile_size:
         return fn(img_bgr)
 
     stride = tile_size - overlap
-    if stride <= 0:
-        raise ValueError("tile_size must be greater than overlap.")
 
     acc = np.zeros((h, w, 3), dtype=np.float32)
     weight = np.zeros((h, w, 1), dtype=np.float32)
@@ -51,4 +52,4 @@ def process_tiled(
             weight[y0:y1, x0:x1] += win
 
     out = acc / np.maximum(weight, 1e-6)
-    return np.clip(out, 0, 255).astype(np.uint8)
+    return np.rint(np.clip(out, 0, 255)).astype(np.uint8)

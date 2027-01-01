@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
 
-from cascade_router import CascadingRouter, extract_handcrafted_5
+from cascade_router import CascadingRouter
 
 # Adjust if your DIV2K_valid_HR folder is stored elsewhere
 ROOT = Path(__file__).resolve().parent.parent
@@ -26,25 +26,6 @@ def add_blur(img: np.ndarray, severity: int = 2) -> np.ndarray:
 def add_low_light(img: np.ndarray, severity: int = 2) -> np.ndarray:
     factor = {1: 0.45, 2: 0.30, 3: 0.18}[severity]
     return np.clip(img.astype(np.float32) * factor, 0, 255).astype(np.uint8)
-
-
-def predict_from_array(router: CascadingRouter, img_bgr: np.ndarray) -> tuple[str, bool]:
-    """Run CascadingRouter directly on an in-memory BGR image."""
-    # Stage 1: Fast Handcrafted Random Forest
-    h_feat = extract_handcrafted_5(img_bgr)
-    rf_pred = router.rf_model.predict(h_feat)[0]
-
-    if rf_pred in {"Blurry", "Noisy"}:
-        return rf_pred, False
-
-    # Stage 2: DINOv2 Layer 2 (Clean vs Dark only)
-    dino_feat = router._extract_dino_layer2_mean_std(img_bgr)
-    all_probs = dict(
-        zip(router.dino_probe.classes_, router.dino_probe.predict_proba(dino_feat)[0])
-    )
-    p_clean = float(all_probs.get("Clean", 0.0))
-    p_dark = float(all_probs.get("Dark", 0.0))
-    return ("Dark" if p_dark >= p_clean else "Clean"), True
 
 
 def main():
@@ -78,10 +59,10 @@ def main():
         ]
 
         for v_img, true_label in variants:
-            pred_label, went_to_dino = predict_from_array(router, v_img)
+            res = router.predict(v_img)
             y_true.append(true_label)
-            y_pred.append(pred_label)
-            if went_to_dino:
+            y_pred.append(res["final_label"])
+            if res["routed_to_dino"]:
                 routed_count += 1
 
         if (i + 1) % 20 == 0 or (i + 1) == len(image_paths):

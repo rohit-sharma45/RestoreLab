@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Dict, Union
+from typing import Dict, Optional, Union
 
 import cv2
 import joblib
@@ -40,13 +40,109 @@ def extract_handcrafted_5(img_bgr: np.ndarray, max_side: int = 512) -> np.ndarra
     return np.array([[lap_var, mean_lum, std_lum, noise_std, dark_frac]], dtype=np.float32)
 
 
+def route_from_probs(
+    rf_probs: Dict[str, float],
+    dino_probs: Optional[Dict[str, float]],
+    tau_rf: float = 0.65,
+    tau_rf_noisy: float = 0.85,
+    tau_dark: float = 0.50,
+    tau_override: float = 0.50,
+) -> Dict:
+    """
+    Single shared routing function used by inference, tuning, and evaluation.
+
+    Paths:
+    1. stage1        : RF predicts Blurry (>= tau_rf) or Noisy (>= tau_rf_noisy) -> trust Stage 1 directly.
+    2. all_4_classes : RF is uncertain on Blurry/Noisy, OR DINOv2 strongly disagrees with RF Clean/Dark
+                       (puts >= tau_override probability on Blurry or Noisy) -> full 4-class DINOv2 decision.
+    3. clean_vs_dark : RF predicts Clean/Dark and DINOv2 agrees it is not Blurry/Noisy -> binary Clean vs Dark.
+    """
+    rf_pred = max(rf_probs, key=rf_probs.get)
+    rf_conf = float(rf_probs[rf_pred])
+
+    # Path 1: Confident Blurry / Noisy -> short-circuit at Stage 1
+    if (rf_pred == "Blurry" and rf_conf >= tau_rf) or (rf_pred == "Noisy" and rf_conf >= tau_rf_noisy):
+        return {
+            "final_label": rf_pred,
+            "confidence": rf_conf,
+            "route": "stage1",
+            "routed_to_dino": False,
+            "stage2_mode": None,
+            "probs": rf_probs,
+            "stage1_pred": rf_pred,
+            "stage1_conf": rf_conf,
+            "stage1_rf_probs": rf_probs,
+        }
+
+    if dino_probs is None:
+        raise ValueError("dino_probs is required whenever Stage 1 does not short-circuit.")
+
+    # Check if DINOv2 strongly disagrees with a Clean/Dark RF prediction (Bug 4 fix)
+    if rf_pred in ("Clean", "Dark"):
+        other_max = max(dino_probs.get("Blurry", 0.0), dino_probs.get("Noisy", 0.0))
+        if other_max >= tau_override:
+            dino_pred = max(dino_probs, key=dino_probs.get)
+            return {
+                "final_label": dino_pred,
+                "confidence": float(dino_probs[dino_pred]),
+                "route": "all_4_classes",
+                "routed_to_dino": True,
+                "stage2_mode": "all_4_classes",
+                "probs": dino_probs,
+                "stage1_pred": rf_pred,
+                "stage1_conf": rf_conf,
+                "stage1_rf_probs": rf_probs,
+                "stage2_dino_all_probs": dino_probs,
+            }
+
+        # Path 2: Clean / Dark -> binary DINOv2 decision
+        p_clean = float(dino_probs.get("Clean", 0.0))
+        p_dark = float(dino_probs.get("Dark", 0.0))
+        total = p_clean + p_dark
+        if total > 0:
+            p_dark_norm = p_dark / total
+            p_clean_norm = p_clean / total
+        else:
+            p_dark_norm, p_clean_norm = 0.5, 0.5
+
+        if p_dark_norm >= tau_dark:
+            final_label, conf = "Dark", p_dark_norm
+        else:
+            final_label, conf = "Clean", p_clean_norm
+
+        cd_probs = {"Clean": p_clean_norm, "Dark": p_dark_norm}
+        return {
+            "final_label": final_label,
+            "confidence": float(conf),
+            "route": "clean_vs_dark",
+            "routed_to_dino": True,
+            "stage2_mode": "clean_vs_dark",
+            "probs": cd_probs,
+            "stage1_pred": rf_pred,
+            "stage1_conf": rf_conf,
+            "stage1_rf_probs": rf_probs,
+            "stage2_dino_cd_probs": cd_probs,
+            "stage2_dino_all_probs": dino_probs,
+        }
+
+    # Path 3: Uncertain Blurry / Noisy -> full 4-class DINOv2 tiebreaker
+    dino_pred = max(dino_probs, key=dino_probs.get)
+    return {
+        "final_label": dino_pred,
+        "confidence": float(dino_probs[dino_pred]),
+        "route": "all_4_classes",
+        "routed_to_dino": True,
+        "stage2_mode": "all_4_classes",
+        "probs": dino_probs,
+        "stage1_pred": rf_pred,
+        "stage1_conf": rf_conf,
+        "stage1_rf_probs": rf_probs,
+        "stage2_dino_all_probs": dino_probs,
+    }
+
+
 class CascadingRouter:
-    """
-    Three-path cascading image degradation router:
-      1. Stage 1 RF predicts Blurry/Noisy with prob >= tau_rf -> trust Stage 1 directly.
-      2. Stage 1 RF predicts Clean/Dark -> Stage 2 DINOv2 binary (Clean vs Dark).
-      3. Stage 1 RF predicts Blurry/Noisy with prob < tau_rf -> Stage 2 DINOv2 all 4 classes.
-    """
+    """Three-path cascading image degradation router using the shared route_from_probs()."""
 
     def __init__(
         self,
@@ -54,11 +150,15 @@ class CascadingRouter:
         dino_probe_path: Path = DEFAULT_DINO_PROBE_PATH,
         dino_model_name: str = DEFAULT_DINO_MODEL,
         tau_rf: float = 0.65,
+        tau_rf_noisy: float = 0.85,
         tau_dark: float = 0.50,
+        tau_override: float = 0.50,
         device: str = None,
     ):
         self.tau_rf = float(tau_rf)
+        self.tau_rf_noisy = float(tau_rf_noisy)
         self.tau_dark = float(tau_dark)
+        self.tau_override = float(tau_override)
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
 
         if not Path(rf_path).exists():
@@ -92,12 +192,10 @@ class CascadingRouter:
         self,
         img_input: Union[str, Path, np.ndarray],
         tau_rf: float = None,
+        tau_rf_noisy: float = None,
         tau_dark: float = None,
+        tau_override: float = None,
     ) -> Dict:
-        """
-        Accepts either a file path (str/Path) or a BGR numpy array.
-        Returns a dictionary matching eval_real.py expectations.
-        """
         if isinstance(img_input, (str, Path)):
             img_bgr = cv2.imread(str(img_input))
             if img_bgr is None:
@@ -105,8 +203,10 @@ class CascadingRouter:
         else:
             img_bgr = img_input
 
-        rf_thresh = self.tau_rf if tau_rf is None else float(tau_rf)
-        dark_thresh = self.tau_dark if tau_dark is None else float(tau_dark)
+        rf_t = self.tau_rf if tau_rf is None else float(tau_rf)
+        rf_n_t = self.tau_rf_noisy if tau_rf_noisy is None else float(tau_rf_noisy)
+        dark_t = self.tau_dark if tau_dark is None else float(tau_dark)
+        ovr_t = self.tau_override if tau_override is None else float(tau_override)
 
         # Stage 1: Handcrafted Random Forest
         rf_feat = extract_handcrafted_5(img_bgr)
@@ -117,18 +217,13 @@ class CascadingRouter:
         rf_pred = max(rf_probs, key=rf_probs.get)
         rf_conf = rf_probs[rf_pred]
 
-        # Path 1: Confident Blurry / Noisy -> short-circuit at Stage 1
-        if (rf_pred == "Blurry" and rf_conf >= rf_thresh) or (rf_pred == "Noisy" and rf_conf >= 0.85):
-            return {
-                "final_label": rf_pred,
-                "confidence": rf_conf,
-                "route": "stage1",
-                "routed_to_dino": False,
-                "stage2_mode": None,
-                "probs": rf_probs,
-                "stage1_pred": rf_pred,
-                "stage1_conf": rf_conf,
-            }
+        # Skip DINOv2 forward pass when Stage 1 short-circuits
+        if (rf_pred == "Blurry" and rf_conf >= rf_t) or (rf_pred == "Noisy" and rf_conf >= rf_n_t):
+            return route_from_probs(
+                rf_probs, None,
+                tau_rf=rf_t, tau_rf_noisy=rf_n_t,
+                tau_dark=dark_t, tau_override=ovr_t,
+            )
 
         # Stage 2: Extract DINOv2 Layer 2 embedding
         dino_feat = self._extract_dino_layer2_mean_std(img_bgr)
@@ -136,47 +231,11 @@ class CascadingRouter:
             self.dino_probe.classes_,
             self.dino_probe.predict_proba(dino_feat)[0],
         )
-
-        # Path 2: Clean / Dark -> binary DINOv2 decision
-        if rf_pred in ("Clean", "Dark"):
-            p_clean = dino_probs.get("Clean", 0.0)
-            p_dark = dino_probs.get("Dark", 0.0)
-            total = p_clean + p_dark
-            if total > 0:
-                p_dark_norm = p_dark / total
-                p_clean_norm = p_clean / total
-            else:
-                p_dark_norm, p_clean_norm = 0.5, 0.5
-
-            if p_dark_norm >= dark_thresh:
-                final_label, conf = "Dark", p_dark_norm
-            else:
-                final_label, conf = "Clean", p_clean_norm
-
-            return {
-                "final_label": final_label,
-                "confidence": conf,
-                "route": "clean_vs_dark",
-                "routed_to_dino": True,
-                "stage2_mode": "clean_vs_dark",
-                "probs": {"Clean": p_clean_norm, "Dark": p_dark_norm},
-                "stage1_pred": rf_pred,
-                "stage1_conf": rf_conf,
-            }
-
-        # Path 3: Uncertain Blurry / Noisy (< tau_rf) -> full 4-class DINOv2 tiebreaker
-        dino_pred = max(dino_probs, key=dino_probs.get)
-        dino_conf = dino_probs[dino_pred]
-        return {
-            "final_label": dino_pred,
-            "confidence": dino_conf,
-            "route": "all_4_classes",
-            "routed_to_dino": True,
-            "stage2_mode": "all_4_classes",
-            "probs": dino_probs,
-            "stage1_pred": rf_pred,
-            "stage1_conf": rf_conf,
-        }
+        return route_from_probs(
+            rf_probs, dino_probs,
+            tau_rf=rf_t, tau_rf_noisy=rf_n_t,
+            tau_dark=dark_t, tau_override=ovr_t,
+        )
 
 
 if __name__ == "__main__":

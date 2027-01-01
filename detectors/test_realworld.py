@@ -23,13 +23,16 @@ def main():
 
     for img_path in images:
         res = router.predict(img_path)
-        stage = "Stage 2 (DINOv2)" if res["routed_to_dino"] else "Stage 1 (RF direct)"
+        stage = "Stage 2 (DINOv2)" if res.get("routed_to_dino") else "Stage 1 (RF direct)"
         print(f"FILE: {img_path.name}")
         print(f"  FINAL      : {res['final_label']} (conf={res['confidence']:.3f}) via {stage}")
-        print(f"  STAGE 1 RF : {res['stage1_rf_label']} | probs={res['stage1_rf_probs']}")
-        if res["stage2_mode"] == "clean_vs_dark":
+        print(f"  ROUTE      : {res.get('route', 'N/A')}")
+        print(f"  STAGE 1 RF : {res.get('stage1_pred', res.get('stage1_rf_label', 'N/A'))}")
+        if "stage1_rf_probs" in res:
+            print(f"  RF PROBS   : {res['stage1_rf_probs']}")
+        if "stage2_dino_cd_probs" in res:
             print(f"  STAGE 2 C/D: {res['stage2_dino_cd_probs']}")
-        elif res["stage2_mode"] == "all_4_classes":
+        if "stage2_dino_all_probs" in res:
             print(f"  STAGE 2 ALL: {res['stage2_dino_all_probs']}")
         print("-" * 90)
 
